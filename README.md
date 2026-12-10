@@ -1,6 +1,6 @@
 # Foyer
 
-**Your film lobby: organise a drive of movies, then browse it like a streaming service.**
+**Your film lobby: organise a drive of movies, then browse it like a streaming service.** 
 
 Foyer is a desktop app for people who keep their films as files on a hard drive or USB stick. Point it at a messy movie folder and it tidies the names, fetches posters, backgrounds and logos, and turns the drive into a Netflix-style library you can browse, search and play. It can also help you find new films (Browse) and watch what is downloading (Downloads).
 
