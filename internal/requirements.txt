@@ -1,0 +1,768 @@
+"""
+rematch.py — "Fix match": tell Foyer which film a folder REALLY is, after it guessed wrong.
+
+The engine (no GUI) does the work:
+    parse_ref / lookup_ref   a pasted TMDB link, a "tmdb 603" id or an IMDb id -> the entry
+    original_names           what the release was called before Foyer renamed it
+    plan                     what would be renamed (shown to you first)
+    apply                    renames the folder + file, sets the wrong artwork/info aside (nothing is deleted:
+                             it goes to the undo folder), fetches the right ones, moves your My List / Watched
+                             marks across and teaches Foyer so the same release is recognised next time
+
+FixMatchDialog is the window the film popup opens.
+"""
+import io
+import os
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+import uuid
+from pathlib import Path
+
+import requests
+
+import cleaner
+import config
+import corrections
+import libmeta
+import media_info
+import organizer as O
+import theme
+import tmdb as T
+import userdata
+from theme import Pill, PillEntry, Switch
+
+try:
+    from PIL import Image, ImageTk
+    HAS_PIL = True
+except ImportError:                                   # pragma: no cover
+    HAS_PIL = False
+
+
+# ================================================================== #
+#  Engine                                                              #
+# ================================================================== #
+def parse_ref(text):
+    """A pasted reference -> ("movie"|"tv", tmdb id) or ("imdb", "tt…"); None when it's just words.
+    Accepts a themoviedb.org link, an imdb.com link, a bare tt id, or  tmdb 603 / movie 603 / tv 1399.
+    (A bare number is NOT an id: it is the title of '1917' or '2012'.)"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    m = re.search(r"themoviedb\.org/(movie|tv)/(\d+)", t, re.I)
+    if m:
+        return m.group(1).lower(), int(m.group(2))
+    m = re.search(r"\btt\d{5,}\b", t)
+    if m:
+        return "imdb", m.group(0)
+    m = re.fullmatch(r"(?:tmdb[\s:#/-]*)?(movie|tv)?[\s:#/-]*(\d{1,9})", t, re.I)
+    if m and (m.group(1) or t.lower().startswith("tmdb")):
+        return (m.group(1) or "movie").lower(), int(m.group(2))
+    return None
+
+
+def lookup_ref(ref, key, session=None):
+    """The TMDB entry a parse_ref() result points at (movie first for a bare id), or None."""
+    if not ref:
+        return None
+    kind, val = ref
+    if kind == "imdb":
+        return T.find_imdb(val, key, session)
+    return T.get_entry(val, kind, key, session)
+
+
+def search(query, year, key, session=None, include_tv=False):
+    """Candidates for the Fix match list: a pasted link/id gives that one entry; words search TMDB."""
+    ref = parse_ref(query)
+    if ref:
+        hit = lookup_ref(ref, key, session)
+        return [hit] if hit else []
+    res = T.search_many(query, year, key, session, include_tv=include_tv)
+    if not res and year:
+        res = T.search_many(query, None, key, session, include_tv=include_tv)
+    return res
+
+
+def runtime_of(result, key, session=None):
+    """(minutes, episodes) TMDB gives for an entry; (None, 0) when it doesn't know."""
+    if result.get("media_type") == "tv":
+        tv = T.get_tv_runtime(result["id"], key, session)
+        return (tv["episode"], tv["episodes"]) if tv else (None, 0)
+    mins = result.get("runtime") or T.get_runtime(result["id"], key, session, "movie")
+    return mins, 0
+
+
+def fits(actual, mins, episodes=0, pct=0.20):
+    """Does a file of `actual` minutes fit an entry running `mins`?  True / False / None (can't tell)."""
+    if not actual or not mins:
+        return None
+    ok = not media_info.runtime_off(actual, mins, pct)
+    if not ok and 1 < (episodes or 0) <= 4:                 # a TV film TMDB files as 2-3 episodes
+        ok = not media_info.runtime_off(actual, mins * episodes, pct)
+    return ok
+
+
+def videos_of(folder):
+    try:
+        return sorted((f for f in Path(folder).iterdir() if f.is_file() and cleaner.is_video(f.name)),
+                      key=lambda f: f.name.lower())
+    except OSError:
+        return []
+
+
+def file_minutes(folder):
+    """Total running time of the videos in the folder (None if unreadable)."""
+    total = 0.0
+    vids = videos_of(folder)
+    for f in vids:
+        d = media_info.duration_minutes(f)
+        if d is None:
+            return None
+        total += d
+    return total or None
+
+
+def _journal_names(folder):
+    """What the last run renamed this folder / its video from (the undo journal remembers)."""
+    import json
+    out = {}
+    try:
+        ops = json.loads(O.UNDO_FILE.read_text(encoding="utf-8")).get("ops") or []
+    except Exception:
+        return out
+    folder = Path(folder)
+    for op in ops:
+        if not op or op[0] != "move" or len(op) < 3:
+            continue
+        src, dst = Path(op[1]), Path(op[2])
+        if dst == folder:
+            out["folder"] = src.name
+        elif dst.parent == folder and cleaner.is_video(dst.name):
+            out["file"] = src.name
+    return out
+
+
+def original_names(folder):
+    """{"file": ..., "folder": ...} the film arrived with (empty when Foyer never saw it come in)."""
+    folder = Path(folder)
+    o = corrections.origin_of(folder.name) or {}
+    out = {k: o[k] for k in ("file", "folder") if o.get(k)}
+    if not out.get("file"):
+        out.update({k: v for k, v in _journal_names(folder).items() if v})
+    return out
+
+
+def search_hint(folder):
+    """(title, year, shown name) to prefill the search with: what the release was called, else the folder."""
+    names = original_names(folder)
+    src = names.get("file") or names.get("folder") or Path(folder).name
+    title, year, _q = cleaner.rough_clean(src)
+    return title or Path(folder).name, year, (src if names else "")
+
+
+def _marker(old_name, media, n_videos):
+    """Part / episode marker for one of several video files in a folder ('' for a single film)."""
+    if n_videos <= 1 and media != "tv":
+        return ""
+    if n_videos <= 1:
+        return "S01E01"
+    m = re.search(r"s\d+e(\d+)", old_name, re.I) or re.search(r"(?:part|pt|cd)[\s._-]*(\d+)", old_name, re.I)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return f"S01E{n:02d}" if media == "tv" else f"Part {n}"
+
+
+def _same_path(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def plan(folder, result):
+    """What Fix match would do for this folder and entry (touches nothing):
+    {"old_folder", "new_folder", "target": Path, "files": [(Path, new name)], "same_id": bool, "copy": bool}"""
+    folder = Path(folder)
+    media = "tv" if result.get("media_type") == "tv" else "movie"
+    base = cleaner.build_folder_name(result["title"], result.get("year"))
+    target, copy = folder.parent / base, False
+    if folder.name == base or folder.name.startswith(base + " (copy"):
+        target = folder
+    elif target.exists() and not _same_path(target, folder):
+        n, copy = 1, True
+        while (folder.parent / f"{base} (copy{'' if n == 1 else n})").exists():
+            n += 1
+        target = folder.parent / f"{base} (copy{'' if n == 1 else n})"
+
+    vids = videos_of(folder)
+    orig = original_names(folder).get("file", "")
+    files, taken = [], set()
+    for v in vids:
+        mk = _marker(v.name, media, len(vids))
+        if mk is None:                                    # one of several files, no part number: leave it
+            continue
+        q = cleaner.extract_quality(v.name) or cleaner.extract_quality(orig)
+        new = cleaner.build_file_name(result["title"], result.get("year"), q, v.suffix, episode_marker=mk)
+        if new in taken:
+            continue
+        taken.add(new)
+        if new != v.name:
+            files.append((v, new))
+    info = libmeta.read_info(folder) or {}
+    same = (str(info.get("tmdb_id") or "") == str(result["id"])
+            and (info.get("media") or "movie") == media)
+    return {"old_folder": folder.name, "new_folder": target.name, "target": target, "files": files,
+            "same_id": same, "copy": copy}
+
+
+def _sidecars(folder, old_stem):
+    """Loose files named after the video (poster.jpg doesn't count; 'Film (2020) 720p.en.srt' does)."""
+    out = []
+    try:
+        for f in Path(folder).iterdir():
+            if f.is_file() and not cleaner.is_video(f.name) and f.name.startswith(old_stem) \
+                    and f.name[len(old_stem):len(old_stem) + 1] in (".", " ", "-", "_"):
+                out.append(f)
+    except OSError:
+        pass
+    return out
+
+
+def apply(folder, result, cfg, log=print, remember=True, session=None):
+    """Make `folder` be `result`: names, artwork, info, marks, memory.  Returns
+    {"folder": Path, "warnings": [..], "taught": bool, "trash": Path|None}.  Raises OSError / ValueError only
+    when nothing could be done at all."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"The folder is gone: {folder}")
+    key = (cfg.get("tmdb_api_key") or "").strip()
+    if not key:
+        raise ValueError("Add a TMDB key in Settings first.")
+    media = "tv" if result.get("media_type") == "tv" else "movie"
+    tmdb_id = int(result["id"])
+    title = result["title"]
+    warns = []
+    session = session or requests.Session()
+    session.headers.setdefault("User-Agent", "MovieOrganizer/1.0")
+
+    org = O.Organizer(folder.parent, cfg, log_callback=log)
+    org._session = session
+    org._run_id = f"fixmatch_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    # NOTE: org.journal is deliberately NOT saved - that would replace "Revert Last Run" for the whole library.
+
+    info = libmeta.read_info(folder) or {}
+    old_keys = [str(info["tmdb_id"]) if info.get("tmdb_id") else "", folder.name]
+    names = original_names(folder)
+    p = plan(folder, result)
+    old_name = folder.name
+
+    log(f"🔧 Fixing “{old_name}” → {title} ({result.get('year') or '?'})"
+        + ("  [TV entry]" if media == "tv" else ""))
+
+    # 1. the video file(s) (and the loose files named after them)
+    for old, new in p["files"]:
+        stem = old.stem
+        side = _sidecars(folder, stem) if len(videos_of(folder)) == 1 else []
+        try:
+            org._jrename(old, old.with_name(new))
+            log(f"   📄 RENAME FILE → {new}")
+        except OSError as e:
+            warns.append(f"Could not rename {old.name}: {e}")
+            log(f"   ⚠️  Cannot rename file — skipped: {e}")
+            continue
+        new_stem = Path(new).stem
+        for s in side:
+            try:
+                org._jrename(s, s.with_name(new_stem + s.name[len(stem):]))
+            except OSError:
+                pass
+
+    # 2. the folder
+    cur = folder
+    if p["target"] != folder:
+        log(f"   📁 RENAME FOLDER → {p['target'].name}")
+        try:
+            cur = org._jrename(folder, p["target"])
+        except OSError as e:
+            log(f"   ↪ Direct rename refused ({e.__class__.__name__}) — moving contents instead")
+            if org._merge_folder(folder, p["target"]):
+                cur = p["target"]
+            else:
+                warns.append("The folder could not be renamed (is the film playing, or open in another "
+                             "program?). Close it and run Fix match again.")
+                log("   ⚠️  Could not move everything — the folder keeps its old name")
+
+    # 3. what belongs to the OLD match goes aside (undo folder), never deleted
+    trash = None
+    meta = cur / "metamedia"
+    try:
+        if meta.exists():
+            if p["same_id"]:                                # same film: keep the artwork, re-read the facts
+                for n in ("info.json", "details.json"):
+                    if (meta / n).exists():
+                        org._jtrash(meta / n)
+            else:
+                org._jtrash(meta)
+                log("   🧹 old artwork + info set aside (the previous match was wrong)")
+        for n in ("Open on IMDB.url", "Open on IMDB.html"):
+            if (cur / n).exists():
+                org._jtrash(cur / n)
+        if org.journal:
+            trash = O.UNDO_DIR / org._run_id
+    except OSError as e:
+        warns.append(f"Could not set the old artwork aside: {e}")
+        log(f"   ⚠️  Could not set the old artwork aside: {e}")
+
+    # 4. the right film's links, artwork and facts
+    try:
+        imdb = T.get_imdb_id(tmdb_id, key, session, media)
+        if imdb:
+            O._write_imdb_shortcut(cur, imdb, title)
+            log(f"   🔗 IMDB → {imdb}")
+    except Exception as e:
+        warns.append(f"IMDb link: {e}")
+    org._handle_artwork(tmdb_id, cur, title, False, result.get("original_language", "en"), media=media)
+    org._handle_library_data(tmdb_id, media, cur, False)
+    fresh = libmeta.read_info(cur) or {}
+    if str(fresh.get("tmdb_id") or "") != str(tmdb_id):
+        warns.append("TMDB did not return the film's details (offline?). Run Fix match again to fetch them.")
+
+    # 5. bookkeeping: marks, origins, pending warnings, the stale cache entry, and the lesson
+    new_key = str(tmdb_id)
+    try:
+        userdata.rekey(old_keys, new_key)
+    except Exception:
+        pass
+    if cur.name != old_name:
+        corrections.move_origin(old_name, cur.name)
+    if names and not corrections.origin_of(cur.name):
+        corrections.note_origins({cur.name: names})
+    for it in corrections.pending():
+        try:
+            if Path(it.get("path", "")).parent in (folder, cur):
+                corrections.resolve_pending(it["path"])
+        except Exception:
+            pass
+    taught = False
+    src = names.get("file") or names.get("folder")
+    if not src and not info.get("tmdb_id"):
+        src = old_name                              # never matched: the folder name IS what the release was called
+    if src:
+        t, y, _q = cleaner.rough_clean(src)
+        try:                                                   # a wrong guess cached earlier must not come back
+            cache = T.load_cache()
+            gone = False
+            for kind in ("", "tv"):
+                gone |= cache.pop(T.cache_key(t, y, kind), None) is not None
+            if gone:
+                T.save_cache(cache)
+        except Exception:
+            pass
+        if remember and t:
+            clean = {k: v for k, v in result.items() if k != "overview" and not str(k).startswith("_")}
+            taught = bool(corrections.teach(t, y, clean, name=src))
+            if taught:
+                log(f"   🎓 Remembered: a file called “{t}”{f' ({y})' if y else ''} is {title}")
+    elif remember:
+        log("   ℹ️  Foyer doesn't know what this release was called before, so there is nothing to remember "
+            "(the names above are fixed, though).")
+    log(f"✅ Done — {cur.name}")
+    return {"folder": cur, "warnings": warns, "taught": taught, "trash": trash, "old_name": old_name}
+
+
+# ================================================================== #
+#  The window                                                          #
+# ================================================================== #
+def _sz(n):
+    return theme.font(n)
+
+
+class FixMatchDialog(tk.Toplevel):
+    """Search TMDB (or paste a link / id), see how each candidate's length fits the real file, confirm, done."""
+
+    def __init__(self, parent, movie, cfg, on_done=None):
+        super().__init__(parent)
+        self.cfg, self.on_done = cfg, on_done
+        self.folder = Path(movie["folder"])
+        self.key = (cfg.get("tmdb_api_key") or "").strip()
+        self._busy = False
+        self._gen = 0
+        self._q = queue.Queue()
+        self._photos = []
+        self._cards = []
+        self._file_len = None
+        self._new_folder = None
+        self._finished = False              # the folder has moved: this window's list is stale, only Done is left
+        self._pick = None
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "MovieOrganizer/1.0"})
+
+        self.title("Fix match")
+        self.configure(bg=theme.BG)
+        w, h = 820, 700
+        try:
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            x, y = px + max(0, (pw - w) // 2), py + max(0, (ph - h) // 2)
+        except tk.TclError:
+            x = y = 80
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(680, 520)
+        try:
+            self.transient(parent.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda e: self._close())
+
+        info = libmeta.read_info(self.folder) or {}
+        self._info = info
+        cur_t = info.get("title") or movie.get("title") or self.folder.name
+        cur_y = info.get("year") or movie.get("year") or ""
+        kind = "TV show" if info.get("media") == "tv" else "film"
+
+        tk.Label(self, text="Fix match", bg=theme.BG, fg=theme.TEXT, font=theme.font(22, True),
+                 anchor="w").pack(fill="x", padx=26, pady=(20, 0))
+        self._cur = tk.Label(self, bg=theme.BG, fg=theme.DIM, font=theme.font(10), anchor="w", justify="left",
+                             wraplength=760,
+                             text=f"Foyer currently has this as  “{cur_t}”" + (f" ({cur_y})" if cur_y else "")
+                                  + f"  —  a {kind}.\nPick the right film and Foyer renames the folder and file, "
+                                    "swaps the artwork and info, and remembers it.")
+        self._cur.pack(fill="x", padx=26, pady=(2, 2))
+        self._lenl = tk.Label(self, text="Reading the file's length …", bg=theme.BG, fg=theme.FAINT,
+                              font=theme.font(9), anchor="w")
+        self._lenl.pack(fill="x", padx=26)
+
+        title, year, shown = search_hint(self.folder)
+        if shown:
+            tk.Label(self, text=f"It arrived as  {shown}", bg=theme.BG, fg=theme.FAINT, font=theme.font(9),
+                     anchor="w", wraplength=760, justify="left").pack(fill="x", padx=26)
+        self._orig_known = bool(shown)
+
+        sr = tk.Frame(self, bg=theme.BG)
+        sr.pack(fill="x", padx=26, pady=(12, 0))
+        self._qv, self._yv = tk.StringVar(value=title), tk.StringVar(value=year or "")
+        self._pe = PillEntry(sr, textvariable=self._qv, width=30, height=36)
+        self._pe.pack(side="left", fill="x", expand=True)
+        self._ye = PillEntry(sr, textvariable=self._yv, width=5, height=36)
+        self._ye.pack(side="left", padx=(8, 0))
+        self._pe.entry.bind("<Return>", lambda e: self._search())
+        self._ye.entry.bind("<Return>", lambda e: self._search())
+        Pill(sr, "Search", self._search, kind="dark", height=36, width=96).pack(side="left", padx=(8, 0))
+        opt = tk.Frame(self, bg=theme.BG)
+        opt.pack(fill="x", padx=26, pady=(8, 0))
+        self._tv = tk.BooleanVar(value=False)
+        Switch(opt, "Include TV shows", self._tv).pack(side="left")
+        self._tv.trace_add("write", lambda *_: self._search())
+        tk.Label(opt, text="Tip: you can paste a themoviedb.org or imdb.com link, or an id like  tt1234567",
+                 bg=theme.BG, fg=theme.FAINT, font=theme.font(9)).pack(side="left", padx=(16, 0))
+
+        import healthui                                    # (lazy: healthui imports moviedialog)
+        self._list = healthui.Scroll(self)
+
+        # bottom strip first (pack order = who keeps its room when the window is small): footer, then the
+        # confirm bar (hidden until a film is picked), then the log shown while it works; the list takes the rest
+        foot = tk.Frame(self, bg=theme.BG)
+        foot.pack(side="bottom", fill="x", padx=26, pady=12)
+        self._bar_slot = tk.Frame(self, bg=theme.BG)
+        self._bar_slot.pack(side="bottom", fill="x", padx=26)
+        self._bar = tk.Frame(self._bar_slot, bg=theme.CARD, highlightbackground=theme.BORDER,
+                             highlightthickness=1)
+        self._plan = tk.Label(self._bar, bg=theme.CARD, fg=theme.TEXT, font=theme.font(10), anchor="w",
+                              justify="left", wraplength=760)
+        self._plan.pack(fill="x", padx=14, pady=(10, 4))
+        self._rem = tk.BooleanVar(value=True)
+        self._remsw = Switch(self._bar, "Remember this: the same release is recognised next time", self._rem,
+                             bg=theme.CARD)
+        self._brow = tk.Frame(self._bar, bg=theme.CARD)
+        self._brow.pack(fill="x", padx=14, pady=(2, 10))
+        self._go = Pill(self._brow, "Fix it", self._confirm, kind="primary", height=36, width=110, bg=theme.CARD)
+        self._go.pack(side="right")
+        Pill(self._brow, "Cancel", self._cancel_pick, kind="dark", height=36, width=96, bg=theme.CARD
+             ).pack(side="right", padx=(0, 8))
+
+        self._logbox = tk.Text(self, height=9, bg=theme.CARD, fg=theme.DIM, bd=0, highlightthickness=1,
+                               highlightbackground=theme.BORDER, font=theme.font(9), wrap="word",
+                               state="disabled", padx=10, pady=8)
+        self._status = tk.Label(foot, text="", bg=theme.BG, fg=theme.GOOD, font=theme.font(10), anchor="w",
+                                justify="left", wraplength=560)
+        self._status.pack(side="left")
+        self._close_btn = Pill(foot, "Close", self._close, kind="dark", height=36, width=100)
+        self._close_btn.pack(side="right")
+        self._list.pack(fill="both", expand=True, padx=20, pady=(10, 0))
+
+        self.after(60, lambda: theme.style_titlebar(self))
+        self.after(60, self._pump)
+        threading.Thread(target=self._read_len, daemon=True).start()
+        self.after(120, self._search)
+        try:
+            self._pe.entry.focus_set()
+        except tk.TclError:
+            pass
+
+    # -- plumbing -----------------------------------------------------------------------------
+    def _alive(self):
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _pump(self):
+        """Everything background threads have to say reaches the window here, on the UI thread."""
+        if not self._alive():
+            return
+        try:
+            while True:
+                msg = self._q.get_nowait()
+                try:
+                    getattr(self, "_on_" + msg[0])(*msg[1:])
+                except tk.TclError:
+                    pass
+        except queue.Empty:
+            pass
+        self.after(60, self._pump)
+
+    def _close(self):
+        if self._busy:
+            return
+        self.destroy()
+
+    def _read_len(self):
+        self._q.put(("len", file_minutes(self.folder)))
+
+    def _on_len(self, mins):
+        self._file_len = mins
+        self._lenl.config(text=(f"The file on disk runs {media_info.fmt_minutes(mins)}." if mins
+                                else "Couldn't read the file's length — judge by the title and year."))
+        for c in self._cards:
+            self._paint_fit(c)
+
+    # -- search -------------------------------------------------------------------------------
+    def _search(self):
+        if self._busy or self._finished:
+            return
+        q, y = self._qv.get().strip(), self._yv.get().strip()
+        y = y if y.isdigit() and len(y) == 4 else None
+        self._gen += 1
+        gen = self._gen
+        self._cancel_pick()
+        self._list.clear()
+        self._cards, self._photos = [], []
+        if not self.key:
+            self._msg("Add a TMDB key in Settings first.")
+            return
+        if not q:
+            self._msg("Type the film's title.")
+            return
+        self._msg("Searching …")
+        inc = bool(self._tv.get())
+
+        def work():
+            try:
+                res = search(q, y, self.key, self._session, inc)
+            except Exception:
+                res = []
+            self._q.put(("results", gen, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _msg(self, text):
+        self._list.clear()
+        tk.Label(self._list.body, text=text, bg=theme.BG, fg=theme.DIM, font=theme.font(10)).pack(pady=24)
+
+    def _on_results(self, gen, res):
+        if gen != self._gen:
+            return
+        self._list.clear()
+        if not res:
+            self._msg("Nothing found. Try fewer words, another spelling, or paste a link.")
+            return
+        cur_id, cur_media = str(self._info.get("tmdb_id") or ""), self._info.get("media") or "movie"
+        body = self._list.body
+        for r in res:
+            f = tk.Frame(body, bg=theme.CARD, highlightbackground=theme.BORDER, highlightthickness=1)
+            f.pack(fill="x", pady=(0, 8))
+            img = tk.Label(f, bg=theme.CARD, width=6, height=4)
+            img.pack(side="left", padx=10, pady=8)
+            t = tk.Frame(f, bg=theme.CARD)
+            t.pack(side="left", fill="x", expand=True, pady=8)
+            head = tk.Frame(t, bg=theme.CARD)
+            head.pack(fill="x")
+            tk.Label(head, text=f"{r['title']}  ({r.get('year') or '?'})", bg=theme.CARD, fg=theme.TEXT,
+                     font=theme.font(11, True), anchor="w").pack(side="left")
+            tag = "TV SHOW" if r.get("media_type") == "tv" else "FILM"
+            tk.Label(head, text=f" {tag} ", bg=theme.BORDER2, fg=theme.TEXT2, font=theme.font(8, True)
+                     ).pack(side="left", padx=(8, 0))
+            is_cur = str(r["id"]) == cur_id and r.get("media_type", "movie") == cur_media
+            if is_cur:
+                tk.Label(head, text=" CURRENT MATCH ", bg=theme.WARN, fg="#141414", font=theme.font(8, True)
+                         ).pack(side="left", padx=(6, 0))
+            if r.get("original_title") and r["original_title"] != r["title"]:
+                tk.Label(t, text=f"original title: {r['original_title']}", bg=theme.CARD, fg=theme.FAINT,
+                         font=theme.font(9), anchor="w").pack(fill="x")
+            rt = tk.Label(t, text="", bg=theme.CARD, fg=theme.DIM, font=theme.font(9, True), anchor="w")
+            rt.pack(fill="x")
+            tk.Label(t, text=(r.get("overview") or "")[:190], bg=theme.CARD, fg=theme.DIM, font=theme.font(9),
+                     anchor="w", justify="left", wraplength=470).pack(fill="x")
+            Pill(f, "Re-check" if is_cur else "Use this", lambda r=r: self._choose(r),
+                 kind="dark" if is_cur else "primary", height=34, width=100, bg=theme.CARD
+                 ).pack(side="right", padx=12)
+            card = {"r": r, "img": img, "rt": rt, "mins": None, "eps": 0, "loaded": False}
+            self._cards.append(card)
+            threading.Thread(target=self._decorate, args=(gen, len(self._cards) - 1, r), daemon=True).start()
+        self._list.attach()
+
+    def _decorate(self, gen, idx, r):
+        """Poster + runtime of one candidate, fetched in the background."""
+        mins, eps = runtime_of(r, self.key, self._session)
+        pil = None
+        if HAS_PIL and r.get("thumb_url"):
+            try:
+                data = self._session.get(r["thumb_url"], timeout=10).content
+                pil = Image.open(io.BytesIO(data)).convert("RGB").resize((46, 69))
+            except Exception:
+                pil = None
+        self._q.put(("decor", gen, idx, mins, eps, pil))
+
+    def _on_decor(self, gen, idx, mins, eps, pil):
+        if gen != self._gen or idx >= len(self._cards):
+            return
+        c = self._cards[idx]
+        c["mins"], c["eps"], c["loaded"] = mins, eps, True
+        if pil is not None and c["img"].winfo_exists():
+            ph = ImageTk.PhotoImage(pil)
+            self._photos.append(ph)
+            c["img"].config(image=ph, width=46, height=69)
+        self._paint_fit(c)
+
+    def _paint_fit(self, c):
+        if not c["loaded"] or not c["rt"].winfo_exists():
+            return
+        mins, eps = c["mins"], c["eps"]
+        if not mins:
+            c["rt"].config(text="length unknown", fg=theme.FAINT)
+            return
+        tv = c["r"].get("media_type") == "tv"
+        msg = (f"episodes of {mins}m" + (f" × {eps}" if eps else "")) if tv else media_info.fmt_minutes(mins)
+        ok = fits(self._file_len, mins, eps)
+        col = theme.DIM
+        if ok is True:
+            msg, col = msg + "   ✓ fits your file", theme.GOOD
+        elif ok is False:
+            msg, col = msg + "   ✗ doesn't fit your file", theme.WARN
+        c["rt"].config(text=msg, fg=col)
+
+    # -- confirm + apply ----------------------------------------------------------------------
+    def _choose(self, r):
+        if self._busy or self._finished:
+            return
+        self._pick = r
+        p = plan(self.folder, r)
+        lines = [f"Make this  “{r['title']}” ({r.get('year') or '?'})"
+                 + ("  — a TV show" if r.get("media_type") == "tv" else "") + ":"]
+        if p["target"] != self.folder:
+            lines.append(f"📁  {p['old_folder']}   →   {p['new_folder']}"
+                         + ("   (that name is taken, so “(copy)”)" if p["copy"] else ""))
+        for old, new in p["files"][:4]:
+            lines.append(f"📄  {old.name}   →   {new}")
+        if len(p["files"]) > 4:
+            lines.append(f"      … and {len(p['files']) - 4} more files")
+        lines.append("🖼  Artwork and info for the old match are set aside (not deleted) and the right ones "
+                     "downloaded." if not p["same_id"] else "🖼  Same film: the artwork stays, the info is re-read.")
+        self._plan.config(text="\n".join(lines))
+        self._go.configure(state="normal")
+        if self._orig_known:
+            self._remsw.pack(anchor="w", padx=14, before=self._brow)
+        else:
+            self._remsw.pack_forget()
+        self._bar.pack(fill="x", pady=(8, 0))
+
+    def _cancel_pick(self):
+        if self._busy:
+            return
+        self._pick = None
+        try:
+            self._bar.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _confirm(self):
+        if self._busy or not self._pick:
+            return
+        r, remember = self._pick, bool(self._rem.get()) and self._orig_known
+        self._busy = True
+        self._go.configure(state="disabled")
+        self._close_btn.configure(state="disabled")
+        self._status.config(text="Working …", fg=theme.DIM)
+        self._logbox.pack(side="bottom", fill="x", padx=26, pady=(8, 0), before=self._list)
+        self._logbox.configure(state="normal")
+        self._logbox.delete("1.0", "end")
+        self._logbox.configure(state="disabled")
+
+        def work():
+            try:
+                out = apply(self.folder, r, self.cfg, log=lambda s: self._q.put(("log", str(s))),
+                            remember=remember, session=self._session)
+                self._q.put(("done", out))
+            except Exception as e:
+                self._q.put(("fail", f"{e.__class__.__name__}: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_log(self, text):
+        tb = self._logbox
+        tb.configure(state="normal")
+        tb.insert("end", text.rstrip("\n") + "\n")
+        tb.see("end")
+        tb.configure(state="disabled")
+
+    def _on_done(self, out):
+        self._busy = False
+        self._finished = True
+        self._new_folder = out["folder"]
+        self._close_btn.configure(state="normal", text="Done")
+        self._list.pack_forget()                           # the candidates are for a folder that no longer has this name
+        self._logbox.configure(height=16)
+        warn = out.get("warnings") or []
+        self._status.config(text=("✓ Fixed.  " if not warn else "Mostly fixed — ") + (warn[0] if warn else
+                                 f"Now filed as {out['folder'].name}."), fg=theme.GOOD if not warn else theme.WARN)
+        try:
+            self._bar.pack_forget()
+        except tk.TclError:
+            pass
+        if self.on_done:
+            try:
+                self.on_done(out)
+            except Exception:
+                pass
+
+    def _on_fail(self, text):
+        self._busy = False
+        self._close_btn.configure(state="normal")
+        self._go.configure(state="normal")
+        if not self.folder.is_dir():                       # it moved before the failure: reopen from the film
+            self._finished = True
+            text += "  (the folder was renamed - close this and open Fix match again from the film)"
+        self._status.config(text=f"Could not fix it: {text}", fg=theme.WARN)
+        self._on_log(f"⛔ {text}")
+
+
+def open_dialog(root, movie, on_done=None):
+    """Open the Fix match window for a library film (the popup's button calls this)."""
+    from tkinter import messagebox
+    cfg = config.load()
+    if not (cfg.get("tmdb_api_key") or "").strip():
+        messagebox.showinfo("Fix match", "Add your TMDB key in Settings first — Fix match searches TMDB.",
+                            parent=root)
+        return None
+    if not Path(str(movie.get("folder", ""))).is_dir():
+        messagebox.showinfo("Fix match", "This film's folder can't be found any more.", parent=root)
+        return None
+    import moviedialog
+
+    def done(out):
+        cb = on_done or getattr(moviedialog, "ON_CHANGED", None)
+        if cb:
+            cb()
+    return FixMatchDialog(root, movie, cfg, on_done=done)

@@ -1,0 +1,5 @@
+requests>=2.28.0
+Pillow>=9.0.0
+# Optional - the built-in player. On Windows Foyer downloads what it needs by itself
+# (Settings > Player); pip-installing python-mpv is only needed on Linux/macOS.
+python-mpv>=1.0.5
